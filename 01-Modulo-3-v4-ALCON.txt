@@ -1,0 +1,212 @@
+﻿Option Explicit
+
+Sub ALCON()
+'Exportación ALCON v4. Solo adapta encabezado, nombre del cliente y archivo de salida.
+    Dim cuenta As String, rutaElegida As Variant, rutaSalida As String
+    Dim ultimaFilaAlcon As Long, filaOrigenAlcon As Long, filaDestinoAlcon As Long
+    Dim wsOrigenAlcon As Worksheet, wsAlcon As Worksheet, valorPartidaAlcon As Variant
+    Dim libroOrigen As Workbook, libroSalida As Workbook
+    Dim visibilidadAnterior As XlSheetVisibility, ventanas As Boolean
+    Dim eventos As Boolean, pantalla As Boolean, alertas As Boolean, guardado As Boolean
+    Dim preparacionIniciada As Boolean, detalle As String, etapa As String, numeroError As Long
+
+    Set libroOrigen = ThisWorkbook
+    eventos = Application.EnableEvents: pantalla = Application.ScreenUpdating: alertas = Application.DisplayAlerts
+    ventanas = libroOrigen.ProtectWindows
+    On Error GoTo Fallo
+    etapa = "Comprobar hoja y cuenta de origen"
+    If Not TypeOf ActiveSheet Is Worksheet Then Err.Raise 5, , "Seleccione una hoja operativa del libro."
+    Set wsOrigenAlcon = ActiveSheet
+    If Not (wsOrigenAlcon.Parent Is libroOrigen) Then Err.Raise 5, , "Seleccione una hoja de este libro antes de exportar ALCON."
+    cuenta = CuentaDesdeNombreAlcon(wsOrigenAlcon.Name)
+    Set wsAlcon = libroOrigen.Worksheets("ALCON")
+    visibilidadAnterior = wsAlcon.Visible
+
+    etapa = "Elegir archivo de salida"
+    rutaElegida = Application.GetSaveAsFilename(InitialFilename:=cuenta & ".xlsx", _
+        FileFilter:="Libro de Excel (*.xlsx), *.xlsx", FilterIndex:=1, Title:="Guardar archivo ALCON")
+    If VarType(rutaElegida) = vbBoolean Then GoTo Salida
+    rutaSalida = RutaXlsxAlcon(CStr(rutaElegida))
+    If StrComp(rutaSalida, libroOrigen.FullName, vbTextCompare) = 0 Then _
+        Err.Raise 5, , "No se permite sobrescribir el libro de origen."
+
+    etapa = "Preparar hoja temporal ALCON"
+    preparacionIniciada = True
+    Application.EnableEvents = False: Application.ScreenUpdating = False
+    libroOrigen.Unprotect Password:=CLAVE_HOJA
+    wsAlcon.Visible = xlSheetVisible
+    libroOrigen.Protect Password:=CLAVE_HOJA, Structure:=True, Windows:=ventanas
+    wsAlcon.Range("A2:G1048576").ClearContents
+
+    wsAlcon.Range("A1").Value = "CODIGO OFICINA"
+    wsAlcon.Range("B1").Value = "FECHA PARTIDA"
+    wsAlcon.Range("C1").Value = "No. IDENTIFICACION DEL CLIENTE"
+    wsAlcon.Range("D1").Value = "NOMBRE DEL CLIENTE"
+    wsAlcon.Range("E1").Value = "DESCRIPCION DE LA PARTIDA"
+    wsAlcon.Range("F1").Value = "VALOR PARTIDA"
+    wsAlcon.Range("G1").Value = "JUSTIFICACION"
+
+    ultimaFilaAlcon = wsOrigenAlcon.Cells(wsOrigenAlcon.Rows.Count, "F").End(xlUp).Row
+    filaDestinoAlcon = 2
+    etapa = "Preparar filas de salida"
+    For filaOrigenAlcon = 12 To ultimaFilaAlcon
+
+        If IsError(wsOrigenAlcon.Cells(filaOrigenAlcon, "A").Value) Then GoTo SiguienteFilaAlcon
+        If IsError(wsOrigenAlcon.Cells(filaOrigenAlcon, "B").Value) Then GoTo SiguienteFilaAlcon
+        If IsError(wsOrigenAlcon.Cells(filaOrigenAlcon, "D").Value) Then GoTo SiguienteFilaAlcon
+        If IsError(wsOrigenAlcon.Cells(filaOrigenAlcon, "C").Value) Then GoTo SiguienteFilaAlcon
+        If IsError(wsOrigenAlcon.Cells(filaOrigenAlcon, "E").Value) Then GoTo SiguienteFilaAlcon
+        If IsError(wsOrigenAlcon.Cells(filaOrigenAlcon, "F").Value) Then GoTo SiguienteFilaAlcon
+
+        valorPartidaAlcon = wsOrigenAlcon.Cells(filaOrigenAlcon, "F").Value
+
+        If Trim(CStr(valorPartidaAlcon)) = "" Then GoTo SiguienteFilaAlcon
+        If Not IsNumeric(valorPartidaAlcon) Then GoTo SiguienteFilaAlcon
+        If CDbl(valorPartidaAlcon) = 0 Then GoTo SiguienteFilaAlcon
+
+        wsAlcon.Cells(filaDestinoAlcon, "A").Value = wsOrigenAlcon.Cells(filaOrigenAlcon, "A").Value
+        wsAlcon.Cells(filaDestinoAlcon, "B").Value = wsOrigenAlcon.Cells(filaOrigenAlcon, "B").Value
+        wsAlcon.Cells(filaDestinoAlcon, "C").Value = wsOrigenAlcon.Cells(filaOrigenAlcon, "C").Value
+        wsAlcon.Cells(filaDestinoAlcon, "D").Value = NombreClienteAlcon(wsOrigenAlcon.Cells(filaOrigenAlcon, "D").Value)
+        wsAlcon.Cells(filaDestinoAlcon, "E").Value = wsOrigenAlcon.Cells(filaOrigenAlcon, "E").Value
+        wsAlcon.Cells(filaDestinoAlcon, "F").Value = wsOrigenAlcon.Cells(filaOrigenAlcon, "F").Value
+        wsAlcon.Cells(filaDestinoAlcon, "G").Value = wsOrigenAlcon.Cells(filaOrigenAlcon, "E").Value
+        filaDestinoAlcon = filaDestinoAlcon + 1
+SiguienteFilaAlcon:
+    Next filaOrigenAlcon
+
+    etapa = "Crear libro exportado"
+    Application.CutCopyMode = False
+    wsAlcon.Select
+    If filaDestinoAlcon > 2 Then
+        wsAlcon.Range("A1:G" & filaDestinoAlcon - 1).Copy
+    Else
+        wsAlcon.Range("A1:G1").Copy
+    End If
+    Set libroSalida = Workbooks.Add(xlWBATWorksheet)
+    libroSalida.Worksheets(1).Name = "Hoja1"
+    libroSalida.Worksheets(1).Paste Destination:=libroSalida.Worksheets(1).Range("A1")
+    Application.CutCopyMode = False
+
+    etapa = "Guardar archivo .xlsx"
+    'Mantener la confirmación nativa si ya existe el archivo: nunca sobrescribir en silencio.
+    Application.DisplayAlerts = True
+    libroSalida.SaveAs Filename:=rutaSalida, FileFormat:=xlOpenXMLWorkbook
+    If Not libroSalida.Saved Or libroSalida.FileFormat <> xlOpenXMLWorkbook Then _
+        Err.Raise 5, , "No se confirmó el guardado del archivo .xlsx."
+    guardado = True
+Salida:
+    On Error Resume Next
+    Application.CutCopyMode = False
+    If Not libroSalida Is Nothing Then
+        Application.DisplayAlerts = False
+        Err.Clear: libroSalida.Close SaveChanges:=False
+        If Err.Number <> 0 Then detalle = detalle & " No se cerró el libro de salida: " & Err.Description
+    End If
+    'Una cuenta inválida o cancelación previa no debe tocar la hoja temporal ni la protección.
+    If preparacionIniciada Then
+        Err.Clear: libroOrigen.Activate
+        If Err.Number <> 0 Then detalle = detalle & " No se pudo volver al libro origen: " & Err.Description
+        Err.Clear: wsOrigenAlcon.Select
+        If Err.Number <> 0 Then detalle = detalle & " No se pudo volver a la hoja origen: " & Err.Description
+        Err.Clear: wsAlcon.Range("A2:G1048576").ClearContents
+        If Err.Number <> 0 Then detalle = detalle & " No se limpió ALCON: " & Err.Description
+        Err.Clear: libroOrigen.Unprotect Password:=CLAVE_HOJA
+        If Err.Number <> 0 Then detalle = detalle & " No se habilitó la estructura para restaurar ALCON: " & Err.Description
+        Err.Clear: wsAlcon.Visible = visibilidadAnterior
+        If Err.Number <> 0 Then detalle = detalle & " No se restauró la visibilidad de ALCON: " & Err.Description
+        Err.Clear: libroOrigen.Protect Password:=CLAVE_HOJA, Structure:=True, Windows:=ventanas
+        If Err.Number <> 0 Then detalle = detalle & " No se protegió la estructura del libro origen: " & Err.Description
+        If guardado Then
+            Err.Clear: wsOrigenAlcon.Range("A11").Select
+            If Err.Number <> 0 Then detalle = detalle & " No se pudo seleccionar A11: " & Err.Description
+        End If
+    End If
+    Err.Clear: Application.DisplayAlerts = alertas
+    If Err.Number <> 0 Then detalle = detalle & " No se restauraron las alertas: " & Err.Description
+    Err.Clear: Application.ScreenUpdating = pantalla
+    If Err.Number <> 0 Then detalle = detalle & " No se restauró la pantalla: " & Err.Description
+    Err.Clear: Application.EnableEvents = eventos
+    If Err.Number <> 0 Then detalle = detalle & " No se restauraron los eventos: " & Err.Description
+    On Error GoTo 0
+    If detalle <> "" Then
+        If guardado Then detalle = "El archivo se guardó en " & rutaSalida & ", pero hubo un fallo posterior. " & detalle
+        MsgBox "No se completó toda la exportación ALCON: " & detalle, vbCritical
+    ElseIf guardado Then
+        MsgBox "¡Se ha guardado el plano de ALCON en la ruta seleccionada!", vbInformation, "Mensaje"
+    Else
+        MsgBox "Exportación ALCON cancelada. No se guardó el archivo de salida.", vbInformation
+    End If
+    Exit Sub
+Fallo:
+    numeroError = Err.Number
+    detalle = etapa & ". Error " & CStr(numeroError) & ": " & Err.Description
+    Resume Salida
+End Sub
+
+Private Function NombreClienteAlcon(ByVal valor As Variant) As String
+    Dim nombre As String
+    If IsNull(valor) Or IsEmpty(valor) Then Exit Function
+    nombre = UCase$(CStr(valor))
+    Select Case Trim$(nombre)
+        Case "CREDIBANCO AMEX", "CREDIBANCO VISA"
+            NombreClienteAlcon = "CREDIBANCO"
+        Case Else
+            NombreClienteAlcon = nombre
+    End Select
+End Function
+
+Private Function CuentaDesdeNombreAlcon(ByVal nombreHoja As String) As String
+    Dim prefijo As String, texto As String, consecutivo As String, cuenta As String
+    Dim separador As Long, numero As Long, tramo As Variant
+    If Len(nombreHoja) > 31 Then GoTo NombreInvalido
+    If Left$(UCase$(nombreHoja), 7) = "CUENTA " Then
+        prefijo = "CUENTA "
+    ElseIf Left$(UCase$(nombreHoja), 10) = "PLANTILLA " Then
+        prefijo = "PLANTILLA "
+    Else
+        GoTo NombreInvalido
+    End If
+    texto = Mid$(nombreHoja, Len(prefijo) + 1)
+    separador = InStr(1, texto, " - ", vbBinaryCompare)
+    If separador = 0 Then GoTo NombreInvalido
+    consecutivo = Left$(texto, separador - 1)
+    cuenta = Mid$(texto, separador + 3)
+    If Len(consecutivo) > 7 Or Not EsDigitosAlcon(consecutivo) Then GoTo NombreInvalido
+    numero = CLng(consecutivo)
+    If numero < 1 Or numero > 1048567 Then GoTo NombreInvalido
+    If consecutivo <> Format$(numero, "00") Then GoTo NombreInvalido
+    If Len(cuenta) = 0 Then GoTo NombreInvalido
+    For Each tramo In Split(cuenta, "-")
+        If Not EsDigitosAlcon(CStr(tramo)) Then GoTo NombreInvalido
+    Next tramo
+    CuentaDesdeNombreAlcon = cuenta
+    Exit Function
+NombreInvalido:
+    Err.Raise 5, "CuentaDesdeNombreAlcon", "La hoja '" & nombreHoja & "' no contiene una cuenta válida para el nombre del archivo. " & _
+        "Use una hoja CUENTA nn - cuenta (o PLANTILLA nn - cuenta), con dígitos y guiones simples entre grupos. No se exportó el archivo."
+End Function
+
+Private Function EsDigitosAlcon(ByVal texto As String) As Boolean
+    Dim i As Long, caracter As String
+    If Len(texto) = 0 Then Exit Function
+    For i = 1 To Len(texto)
+        caracter = Mid$(texto, i, 1)
+        If caracter < "0" Or caracter > "9" Then Exit Function
+    Next i
+    EsDigitosAlcon = True
+End Function
+
+Private Function RutaXlsxAlcon(ByVal ruta As String) As String
+    Dim separador As Long, punto As Long
+    If Len(ruta) = 0 Then Err.Raise 5, "RutaXlsxAlcon", "No se eligió un nombre de archivo."
+    If LCase$(Right$(ruta, 5)) = ".xlsx" Then
+        RutaXlsxAlcon = ruta
+        Exit Function
+    End If
+    separador = InStrRev(ruta, "\")
+    If InStrRev(ruta, "/") > separador Then separador = InStrRev(ruta, "/")
+    punto = InStrRev(ruta, ".")
+    If punto > separador Then Err.Raise 5, "RutaXlsxAlcon", "El archivo de salida debe tener extensión .xlsx. No se guardó."
+    RutaXlsxAlcon = ruta & ".xlsx"
+End Function
