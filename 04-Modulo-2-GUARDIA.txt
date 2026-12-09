@@ -1,0 +1,2 @@
+﻿    'Continuidad: detener también el llamador si hay errores, antes de crear Hoja1 o tablas dinámicas.
+    ExigirEntradasValidasParaSalida hojaOrigenRec
