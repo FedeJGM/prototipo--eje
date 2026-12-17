@@ -1,0 +1,579 @@
+Option Explicit
+'NeteoUSD v1: registro selectivo, entradas USD y perfil protegido.
+'La lista DATOS es la única fuente de selección; la marca local solo controla integridad.
+'No sustituye el motor de validación ni las fórmulas H:T o la TRM original de J9.
+Private Const REGISTRO As String = "_NeteoUSD_CUIF"
+Private Const INSTALADO As String = "_NeteoUSD_Instalado"
+Private Const PERFIL As String = "_NeteoUSD_Perfil"
+Private Const PROPIEDAD As String = "NeteoUSD/v1"
+Private Const BLOQUE As Long = 10000
+Private Const MAX_AREAS_F As Long = 32
+
+Private Function NombreGlobal(ByVal nombre As String) As Name
+    On Error Resume Next
+    Set NombreGlobal = ThisWorkbook.Names(nombre)
+    On Error GoTo 0
+End Function
+
+Private Function MarcaPerfil(ByVal ws As Worksheet) As Name
+    Dim marca As Name, simple As String
+    For Each marca In ws.Names
+        simple = Mid$(marca.Name, InStrRev(marca.Name, "!") + 1)
+        If StrComp(simple, PERFIL, vbTextCompare) = 0 Then Set MarcaPerfil = marca: Exit Function
+    Next marca
+End Function
+
+Private Function ReferenciaTexto(ByVal texto As String) As String
+    ReferenciaTexto = "=""" & Replace(texto, """", """""") & """"
+End Function
+
+Private Function Contiene(ByVal lista As Collection, ByVal cuif As String) As Boolean
+    Dim valor As Variant
+    If lista Is Nothing Then Exit Function
+    If Len(cuif) = 0 Then Exit Function
+    On Error Resume Next
+    Err.Clear
+    valor = lista.Item("C" & cuif)
+    Contiene = (Err.Number = 0)
+    On Error GoTo 0
+End Function
+
+'Solo lee el rango directo acotado; el alta lo extiende una fila, sin techo de cuentas nuevo.
+Private Function LeerRegistro() As Collection
+    Dim marca As Name, bandera As Name, zona As Range, datos As Worksheet, ws As Worksheet
+    Dim nombreLocal As Name, simple As String, valores As Variant, formulas As Variant
+    Dim i As Long, inicio As Long, cantidad As Long, lista As Collection, cuif As String
+    Set marca = NombreGlobal(REGISTRO): Set bandera = NombreGlobal(INSTALADO)
+    On Error Resume Next
+    Set datos = ThisWorkbook.Worksheets("DATOS")
+    On Error GoTo 0
+    If marca Is Nothing And bandera Is Nothing Then
+        If Not datos Is Nothing Then
+            If Not IsError(datos.Range("P1").Value2) Then
+                If CStr(datos.Range("P1").Value2) = PROPIEDAD Then Err.Raise 5, , "Registro NeteoUSD incompleto. Restaure la copia previa; no continúe como cuenta normal."
+            End If
+        End If
+        Exit Function
+    End If
+    If marca Is Nothing Or bandera Is Nothing Then Err.Raise 5, , "Falta parte del registro NeteoUSD. Restaure la copia previa."
+    If datos Is Nothing Then Err.Raise 5, , "Falta DATOS para NeteoUSD."
+    If bandera.RefersTo <> ReferenciaTexto(PROPIEDAD) Then Err.Raise 5, , "La marca global NeteoUSD es ajena o está alterada."
+    If IsError(datos.Range("P1").Value2) Then Err.Raise 5, , "La propiedad del registro NeteoUSD tiene error."
+    If datos.Range("P1").HasFormula Then Err.Raise 5, , "El registro NeteoUSD no admite fórmula en P1."
+    If CStr(datos.Range("P1").Value2) <> PROPIEDAD Then Err.Raise 5, , "DATOS!P1 no pertenece a NeteoUSD."
+    For Each ws In ThisWorkbook.Worksheets
+        For Each nombreLocal In ws.Names
+            simple = Mid$(nombreLocal.Name, InStrRev(nombreLocal.Name, "!") + 1)
+            If StrComp(simple, REGISTRO, vbTextCompare) = 0 Or StrComp(simple, INSTALADO, vbTextCompare) = 0 Then _
+                Err.Raise 5, , "Un nombre local oculta el registro NeteoUSD; revise " & ws.Name & "."
+        Next nombreLocal
+    Next ws
+    On Error Resume Next
+    Set zona = marca.RefersToRange
+    On Error GoTo 0
+    If zona Is Nothing Then Err.Raise 5, , "El registro NeteoUSD no apunta a un rango."
+    If Not (zona.Parent Is datos) Then Err.Raise 5, , "El registro NeteoUSD apunta a otra hoja/libro."
+    If zona.Areas.Count <> 1 Or zona.Column <> 16 Or zona.Columns.Count <> 1 Or zona.Row <> 2 Then _
+        Err.Raise 5, , "El registro NeteoUSD debe comenzar en DATOS!P2 y ocupar una columna directa."
+    If marca.RefersTo <> "='DATOS'!" & zona.Address Then
+        If marca.RefersTo <> "=DATOS!" & zona.Address Then Err.Raise 5, , "El registro NeteoUSD no es una referencia directa autorizada."
+    End If
+    If IsNull(zona.MergeCells) Then Err.Raise 5, , "El registro NeteoUSD contiene combinaciones parciales."
+    If zona.MergeCells Then Err.Raise 5, , "El registro NeteoUSD contiene combinaciones."
+    Set lista = New Collection
+    For inicio = 1 To zona.Rows.Count Step BLOQUE
+        cantidad = Application.Min(BLOQUE, zona.Rows.Count - inicio + 1)
+        'Resize a dos columnas garantiza matriz incluso con una sola fila; Q no se modifica.
+        valores = zona.Cells(inicio, 1).Resize(cantidad, 2).Value2
+        formulas = zona.Cells(inicio, 1).Resize(cantidad, 2).Formula
+        For i = 1 To cantidad
+            If IsError(valores(i, 1)) Then Err.Raise 5, , "Error en el registro NeteoUSD."
+            If VarType(valores(i, 1)) <> vbString Then Err.Raise 5, , "Los CUIF del registro deben ser texto no vacío. Use el alta controlada."
+            cuif = CStr(valores(i, 1))
+            If Not CuifUSDValido(cuif) Then Err.Raise 5, , "Identificador inválido en el registro NeteoUSD."
+            If Left$(CStr(formulas(i, 1)), 1) = "=" Then Err.Raise 5, , "El registro NeteoUSD no admite fórmulas."
+            If Contiene(lista, cuif) Then Err.Raise 5, , "CUIF duplicado en el registro NeteoUSD."
+            lista.Add cuif, "C" & cuif
+        Next i
+    Next inicio
+    Set LeerRegistro = lista
+End Function
+
+Private Function CuifUSDValido(ByVal cuif As String) As Boolean
+    Dim i As Long, anteriorGuion As Boolean, c As String
+    If Len(cuif) = 0 Then Exit Function
+    For i = 1 To Len(cuif)
+        c = Mid$(cuif, i, 1)
+        If c = "-" Then
+            If i = 1 Or i = Len(cuif) Or anteriorGuion Then Exit Function
+            anteriorGuion = True
+        Else
+            If c < "0" Or c > "9" Then Exit Function
+            anteriorGuion = False
+        End If
+    Next i
+    CuifUSDValido = True
+End Function
+
+Public Function EsUSD(ByVal ws As Worksheet) As Boolean
+    Dim lista As Collection, marca As Name, cuif As String
+    If EsHojaTecnica(ws.Name) Then Exit Function
+    Set lista = LeerRegistro(): Set marca = MarcaPerfil(ws)
+    If lista Is Nothing Then
+        If Not marca Is Nothing Then Err.Raise 5, , "Falta el registro de un perfil NeteoUSD existente. Restaure la copia previa."
+        Exit Function
+    End If
+    cuif = CuifActualNeteoUSD(ws)
+    EsUSD = Contiene(lista, cuif)
+    If EsUSD Then
+        If marca Is Nothing Then Err.Raise 5, , "Cuenta USD pendiente de adaptación. Ejecute InstalarNeteoUSD en una copia; no use F manual."
+        If marca.RefersTo <> ReferenciaTexto(cuif) Then Err.Raise 5, , "El perfil USD no coincide con el CUIF actual. Revise la identidad antes de continuar."
+        If IsError(ws.Range("X11").Value2) Then Err.Raise 5, , "Encabezado USD X11 con error."
+        If ws.Range("X11").HasFormula Then Err.Raise 5, , "Encabezado USD X11 alterado con fórmula."
+        If CStr(ws.Range("X11").Value2) <> "Valor USD" Then Err.Raise 5, , "Encabezado USD X11 alterado. Revise el perfil antes de continuar."
+    Else
+        If Not marca Is Nothing Then Err.Raise 5, , "Perfil USD fuera del registro actual. No se migrará a normal automáticamente."
+    End If
+End Function
+
+Public Function FormulaCanonica(ByVal formula As Variant, ByVal fila As Long) As Boolean
+    If IsError(formula) Or IsNull(formula) Then Exit Function
+    FormulaCanonica = (StrComp(CStr(formula), "=$J$9*X" & CStr(fila), vbBinaryCompare) = 0)
+End Function
+
+Private Function EsNumeroNativo(ByVal valor As Variant) As Boolean
+    Select Case VarType(valor)
+        Case vbByte, vbInteger, vbLong, vbSingle, vbDouble, vbCurrency, vbDecimal
+            EsNumeroNativo = True
+    End Select
+End Function
+
+'No redondea ni reescribe el importe. Evita underflow Decimal antes de convertir.
+Public Function ValorUSDValido(ByVal valor As Variant, ByVal formula As Variant) As Boolean
+    Dim numero As Double, escalado As Variant
+    If Not EsNumeroNativo(valor) Then Exit Function
+    If IsError(formula) Or IsNull(formula) Then Exit Function
+    If Left$(CStr(formula), 1) = "=" Then Exit Function
+    numero = CDbl(valor)
+    If Abs(numero) < 0.000001 Then Exit Function
+    'A esta magnitud la separación de números Double ya es >= 0.125 (máximo tres decimales).
+    If Abs(numero) >= 1000000000000000# Then ValorUSDValido = True: Exit Function
+    escalado = CDec(valor) * CDec(1000000)
+    ValorUSDValido = (escalado = Fix(escalado))
+End Function
+
+Public Function TRMValida(ByVal valor As Variant) As Boolean
+    If Not EsNumeroNativo(valor) Then Exit Function
+    TRMValida = (CDbl(valor) > 0)
+End Function
+
+Public Function ValorCalculadoValido(ByVal valor As Variant, ByVal formula As Variant, ByVal fila As Long) As Boolean
+    If Not FormulaCanonica(formula, fila) Then Exit Function
+    If Not EsNumeroNativo(valor) Then Exit Function
+    ValorCalculadoValido = (CDbl(valor) <> 0)
+End Function
+
+'Se recibe todo por matrices: ninguna consulta a hoja/registro en el bucle por partida.
+Public Function HayDatos(ByRef datos As Variant, ByRef extra As Variant, ByVal i As Long, _
+    ByRef formulas As Variant, ByRef usd As Variant, ByVal fila As Long) As Boolean
+    Dim j As Long, generada As Boolean
+    generada = FormulaCanonica(formulas(i, 6), fila)
+    'Una fórmula canónica multiplicativa nunca devuelve texto: no confundir apóstrofo literal con fórmula.
+    If VarType(datos(i, 6)) = vbString Then generada = False
+    For j = 1 To 7
+        If j <> 6 Or Not generada Then
+            If IsError(datos(i, j)) Then HayDatos = True: Exit Function
+            If Len(CStr(datos(i, j))) > 0 Then HayDatos = True: Exit Function
+            If j = 6 Then
+                If IsError(formulas(i, j)) Then HayDatos = True: Exit Function
+                If Left$(CStr(formulas(i, j)), 1) = "=" Then HayDatos = True: Exit Function
+            End If
+        End If
+    Next j
+    For j = 1 To 2
+        If IsError(extra(i, j)) Then HayDatos = True: Exit Function
+        If Len(CStr(extra(i, j))) > 0 Then HayDatos = True: Exit Function
+    Next j
+    If IsError(usd(i, 1)) Then HayDatos = True: Exit Function
+    If Len(CStr(usd(i, 1))) > 0 Then HayDatos = True: Exit Function
+    If IsError(usd(i, 2)) Then HayDatos = True: Exit Function
+    HayDatos = (Left$(CStr(usd(i, 2)), 1) = "=")
+End Function
+
+Public Function LeerUSD(ByVal ws As Worksheet, ByVal inicio As Long, ByVal cantidad As Long) As Variant
+    Dim valores As Variant, formulas As Variant, resultado() As Variant, i As Long
+    valores = ws.Cells(inicio, 24).Resize(cantidad, 2).Value2
+    formulas = ws.Cells(inicio, 24).Resize(cantidad, 2).Formula
+    ReDim resultado(1 To cantidad, 1 To 2)
+    For i = 1 To cantidad
+        resultado(i, 1) = valores(i, 1): resultado(i, 2) = formulas(i, 1)
+    Next i
+    LeerUSD = resultado
+End Function
+
+Public Function ZonaEntrada(ByVal ws As Worksheet) As Range
+    Set ZonaEntrada = Union(ws.Range("A12:G" & ws.Rows.Count), ws.Range("U12:V" & ws.Rows.Count))
+    If EsUSD(ws) Then Set ZonaEntrada = Union(ZonaEntrada, ws.Range("X12:X" & ws.Rows.Count))
+End Function
+
+Public Sub AplicarBloqueo(ByVal ws As Worksheet)
+    If Not EsUSD(ws) Then Exit Sub
+    ws.Range("F12:F" & ws.Rows.Count).Locked = True
+    ws.Range("X12:X" & ws.Rows.Count).Locked = False
+    ws.Range("X11").Locked = True
+End Sub
+
+'Solo para una copia nueva cuyo controlador elimina la hoja si falla la creación.
+Public Sub PrepararNuevaHoja(ByVal ws As Worksheet)
+    Dim lista As Collection, cuif As String, marca As Name
+    Set lista = LeerRegistro(): Set marca = MarcaPerfil(ws)
+    If Not marca Is Nothing Then Err.Raise 5, , "El modelo contiene un perfil USD heredado. La copia no se usará; revise PLANTILLA."
+    If lista Is Nothing Then Exit Sub
+    cuif = CuifActualNeteoUSD(ws)
+    If Not Contiene(lista, cuif) Then Exit Sub
+    VerificarAdaptacion ws, cuif
+    ws.Names.Add Name:="'" & Replace(ws.Name, "'", "''") & "'!" & PERFIL, RefersTo:=ReferenciaTexto(cuif), Visible:=False
+    ws.Range("X11").Value2 = "Valor USD"
+    ws.Range("X11").Interior.Color = RGB(0, 0, 0): ws.Range("X11").Font.Color = RGB(0, 176, 80)
+    AplicarBloqueo ws
+End Sub
+
+Public Sub PrepararRango(ByVal ws As Worksheet, ByVal primera As Long, ByVal ultima As Long)
+    Dim zona As Range
+    If Not EsUSD(ws) Then Exit Sub
+    Set zona = ws.Range("X" & primera & ":X" & ultima)
+    zona.NumberFormat = "0.000000"
+    zona.Locked = False
+    ws.Range("F" & primera & ":F" & ultima).Locked = True
+    ws.Range("F" & primera & ":F" & ultima).Validation.Delete
+    zona.Validation.Delete
+    With zona.Validation
+        .Add Type:=xlValidateCustom, AlertStyle:=xlValidAlertStop, _
+            Formula1:="=AND(ISNUMBER(X" & primera & "),X" & primera & "<>0,NOT(ISFORMULA(X" & primera & ")))"
+        .IgnoreBlank = True: .ShowError = True
+        .InputTitle = "Valor USD": .ShowInput = True
+        .InputMessage = "Número distinto de cero, máximo seis decimales. Sin fórmulas."
+        .ErrorTitle = "Valor USD inválido"
+        .ErrorMessage = "Use un número distinto de cero, sin fórmula; validación completa verifica seis decimales."
+    End With
+End Sub
+
+'Crea solo F vacía de partidas; no legitima constantes ni fórmulas distintas.
+Public Sub SincronizarFormulas(ByVal ws As Worksheet, ByVal primera As Long, ByVal ultima As Long)
+    Dim inicio As Long, cantidad As Long, i As Long, accion As Long, previa As Long, desde As Long
+    Dim datos As Variant, extra As Variant, formulas As Variant, usd As Variant, presente As Boolean
+    Dim crear As Range, borrar As Range
+    If ultima < primera Then Exit Sub
+    For inicio = primera To ultima Step BLOQUE
+        cantidad = Application.Min(BLOQUE, ultima - inicio + 1)
+        datos = ws.Cells(inicio, 1).Resize(cantidad, 7).Value2
+        formulas = ws.Cells(inicio, 1).Resize(cantidad, 7).Formula
+        extra = ws.Cells(inicio, 21).Resize(cantidad, 2).Value2
+        usd = LeerUSD(ws, inicio, cantidad)
+        previa = 0: desde = 0: Set crear = Nothing: Set borrar = Nothing
+        For i = 1 To cantidad + 1
+            accion = 0
+            If i <= cantidad Then
+                presente = HayDatos(datos, extra, i, formulas, usd, inicio + i - 1)
+                If presente Then
+                    If IsEmpty(datos(i, 6)) Then
+                        If Not IsError(formulas(i, 6)) Then
+                            If Len(CStr(formulas(i, 6))) = 0 Then accion = 1
+                        End If
+                    End If
+                ElseIf FormulaCanonica(formulas(i, 6), inicio + i - 1) Then
+                    accion = 2
+                End If
+            End If
+            If accion <> previa Then
+                If previa <> 0 Then
+                    If previa = 1 Then
+                        AcumularCambioF ws, crear, inicio + desde - 1, inicio + i - 2, True
+                    Else
+                        AcumularCambioF ws, borrar, inicio + desde - 1, inicio + i - 2, False
+                    End If
+                End If
+                desde = i: previa = accion
+            End If
+        Next i
+        AplicarCambioF crear, True
+        AplicarCambioF borrar, False
+    Next inicio
+End Sub
+
+'Agrupar objetos evita cadenas largas, separadores regionales y escrituras aisladas.
+Private Sub AcumularCambioF(ByVal ws As Worksheet, ByRef lote As Range, ByVal primera As Long, ByVal ultima As Long, ByVal crear As Boolean)
+    Dim tramo As Range
+    Set tramo = ws.Cells(primera, 6).Resize(ultima - primera + 1)
+    If Not lote Is Nothing Then
+        If lote.Areas.Count >= MAX_AREAS_F Then
+            AplicarCambioF lote, crear
+            Set lote = Nothing
+        End If
+    End If
+    If lote Is Nothing Then
+        Set lote = tramo
+    Else
+        Set lote = Application.Union(lote, tramo)
+    End If
+End Sub
+
+Private Sub AplicarCambioF(ByVal lote As Range, ByVal crear As Boolean)
+    If lote Is Nothing Then Exit Sub
+    If crear Then
+        lote.FormulaR1C1 = "=R9C10*RC[18]"
+    Else
+        lote.ClearContents
+    End If
+End Sub
+
+Public Function RevisarTRM(ByVal ws As Worksheet, ByVal marcar As Boolean, ByVal diagnostico As Boolean) As Long
+    'Recalcular el resultado, nunca reemplazar la fórmula ni el modo global de cálculo.
+    ws.Range("J9").Calculate
+    If TRMValida(ws.Range("J9").Value2) Then
+        If marcar Then NeteoValidaciones.QuitarRojoEnRango ws.Range("J9")
+    Else
+        RevisarTRM = 1
+        If marcar Then ws.Range("J9").Interior.Color = RGB(255, 0, 0)
+        If diagnostico Then NeteoDiagnostico.RegistrarControlTRM
+    End If
+End Function
+
+'Omitir F por segmentos mantiene exactamente la correspondencia del rango elegido.
+Public Sub CopiarImportacion(ByVal origen As Range, ByVal destino As Range, ByVal esUSD As Boolean)
+    Dim izquierda As Long, derecha As Long, offsetF As Long
+    izquierda = destino.Column: derecha = izquierda + destino.Columns.Count - 1
+    If esUSD And izquierda <= 6 And derecha >= 6 Then
+        offsetF = 6 - izquierda
+        If offsetF > 0 Then
+            origen.Resize(origen.Rows.Count, offsetF).Copy
+            destino.Resize(destino.Rows.Count, offsetF).PasteSpecial Paste:=xlPasteValues
+        End If
+        If derecha > 6 Then
+            origen.Offset(0, offsetF + 1).Resize(origen.Rows.Count, derecha - 6).Copy
+            destino.Offset(0, offsetF + 1).Resize(destino.Rows.Count, derecha - 6).PasteSpecial Paste:=xlPasteValues
+        End If
+    Else
+        origen.Copy: destino.PasteSpecial Paste:=xlPasteValues
+    End If
+End Sub
+
+'Inspección sin escritura: cualquier importe previo F no canónico detiene toda la adaptación.
+Private Sub VerificarAdaptacion(ByVal ws As Worksheet, ByVal cuif As String)
+    Dim ultima As Range, limite As Long, inicio As Long, cantidad As Long, i As Long
+    Dim valores As Variant, formulas As Variant, marca As Name
+    Set marca = MarcaPerfil(ws)
+    If Not marca Is Nothing Then
+        If marca.RefersTo <> ReferenciaTexto(cuif) Then Err.Raise 5, , "Perfil incompatible en " & ws.Name & "; revisión manual requerida."
+    End If
+    If marca Is Nothing Then
+        If Application.CountA(ws.Range("X:X")) > 0 Then Err.Raise 5, , "La columna X de " & ws.Name & " contiene información ajena. No se sobrescribió."
+    Else
+        If IsError(ws.Range("X11").Value2) Then Err.Raise 5, , "Encabezado X11 alterado."
+        If CStr(ws.Range("X11").Value2) <> "Valor USD" Then Err.Raise 5, , "Encabezado USD alterado en " & ws.Name & "."
+    End If
+    NeteoRespaldos.VerificarContenidoRestaurable ws.Range("X11:X" & ws.Rows.Count)
+    NeteoRespaldos.VerificarContenidoRestaurable ws.Range("F12:F" & ws.Rows.Count)
+    Set ultima = ws.Range("F12:F" & ws.Rows.Count).Find(What:="*", After:=ws.Range("F12"), _
+        LookIn:=xlFormulas, LookAt:=xlPart, SearchOrder:=xlByRows, SearchDirection:=xlPrevious, MatchCase:=False, SearchFormat:=False)
+    If ultima Is Nothing Then Exit Sub
+    limite = ultima.Row
+    For inicio = 12 To limite Step BLOQUE
+        cantidad = Application.Min(BLOQUE, limite - inicio + 1)
+        valores = ws.Cells(inicio, 6).Resize(cantidad, 2).Value2
+        formulas = ws.Cells(inicio, 6).Resize(cantidad, 2).Formula
+        For i = 1 To cantidad
+            If IsError(valores(i, 1)) Then Err.Raise 5, , "F con error en " & ws.Name & ". No se adaptó ninguna cuenta."
+            If Len(CStr(formulas(i, 1))) > 0 Then
+                If VarType(valores(i, 1)) = vbString Then Err.Raise 5, , "F contiene texto/manual en " & ws.Name & ". No se adaptó ni convirtió."
+                If Not FormulaCanonica(formulas(i, 1), inicio + i - 1) Then _
+                    Err.Raise 5, , "Importe F manual o fórmula no autorizada en " & ws.Name & "!F" & (inicio + i - 1) & ". No se borró ni convirtió. Revise antes de adaptar."
+            End If
+        Next i
+    Next inicio
+End Sub
+
+Private Sub VerificarZonaRegistroNueva(ByVal datos As Worksheet)
+    Dim marca As Name, zona As Range, nombreLocal As Name, ws As Worksheet
+    If Application.CountA(datos.Range("P:P")) > 0 Then Err.Raise 5, , "DATOS!P contiene datos ajenos; no se sobrescribió."
+    NeteoRespaldos.VerificarContenidoRestaurable datos.Range("P:P")
+    For Each marca In ThisWorkbook.Names
+        Set zona = Nothing
+        On Error Resume Next
+        Set zona = marca.RefersToRange
+        On Error GoTo 0
+        If Not zona Is Nothing Then
+            If zona.Parent Is datos Then
+                If Not Intersect(zona, datos.Range("P:P")) Is Nothing Then Err.Raise 5, , "Un nombre existente utiliza DATOS!P."
+            End If
+        End If
+    Next marca
+    For Each ws In ThisWorkbook.Worksheets
+        For Each nombreLocal In ws.Names
+            If InStr(1, nombreLocal.Name, REGISTRO, vbTextCompare) > 0 Or InStr(1, nombreLocal.Name, INSTALADO, vbTextCompare) > 0 Then _
+                Err.Raise 5, , "Hay un nombre local incompatible con NeteoUSD."
+        Next nombreLocal
+    Next ws
+    Set zona = Nothing
+    On Error Resume Next
+    Set zona = datos.Range("P:P").SpecialCells(xlCellTypeAllValidation)
+    On Error GoTo 0
+    If Not zona Is Nothing Then Err.Raise 5, , "DATOS!P tiene validaciones ajenas; no se reemplazarán."
+End Sub
+
+Private Sub VerificarEspacioAlta(ByVal celda As Range)
+    Dim marca As Name, zona As Range
+    If Application.CountA(celda) > 0 Then Err.Raise 5, , "La siguiente celda del registro contiene información ajena."
+    NeteoRespaldos.VerificarContenidoRestaurable celda
+    For Each marca In ThisWorkbook.Names
+        Set zona = Nothing
+        On Error Resume Next
+        Set zona = marca.RefersToRange
+        On Error GoTo 0
+        If Not zona Is Nothing Then
+            If zona.Parent Is celda.Parent Then
+                If Not Intersect(zona, celda) Is Nothing Then Err.Raise 5, , "La ampliación del registro invade otro nombre definido."
+            End If
+        End If
+    Next marca
+    Set zona = Nothing
+    On Error Resume Next
+    Set zona = celda.SpecialCells(xlCellTypeAllValidation)
+    On Error GoTo 0
+    If Not zona Is Nothing Then
+        Set zona = Intersect(zona, celda)
+        If Not zona Is Nothing Then Err.Raise 5, , "La ampliación del registro invade una validación ajena."
+    End If
+End Sub
+
+'Alta y reinstalación comparten preflight, backup y restauración: no existe segunda lista.
+Public Sub InstalarNeteoUSD()
+    EjecutarInstalacion ""
+End Sub
+
+Public Sub AgregarCuifNeteoUSD()
+    Dim cuif As String
+    cuif = InputBox("Ingrese el CUIF exacto para agregar al registro USD. No se derivarán valores desde F.", "Alta CUIF USD")
+    If Len(cuif) = 0 Then Exit Sub
+    If Not CuifUSDValido(cuif) Then MsgBox "CUIF inválido. No se modificó el registro.", vbExclamation: Exit Sub
+    EjecutarInstalacion cuif
+End Sub
+
+Private Sub EjecutarInstalacion(ByVal alta As String)
+    Dim clave As String, lista As Collection, nuevas As Boolean, datos As Worksheet, ws As Worksheet
+    Dim hojas As Collection, cuifs As Collection, marca As Name, zona As Range
+    Dim i As Long, cuif As String, ultima As Long, copia As String, detalle As String, tocadas As Boolean
+    Dim eventos As Boolean, pantalla As Boolean, cancelacion As XlEnableCancelKey, capturado As Boolean
+    clave = InputBox("Ingrese la contraseña autorizada. Esta ventana muestra los caracteres escritos.", "Instalar NeteoUSD")
+    If Len(clave) = 0 Then Exit Sub
+    If clave <> CLAVE_HOJA Then MsgBox "Contraseña incorrecta. No se modificó el libro.", vbExclamation: Exit Sub
+    clave = vbNullString
+    On Error GoTo Fallo
+    If Not (ActiveWorkbook Is ThisWorkbook) Then Err.Raise 5, , "Active el libro de estas macros."
+    If ThisWorkbook.ReadOnly Or ThisWorkbook.Path = "" Or ThisWorkbook.FileFormat <> xlOpenXMLWorkbookMacroEnabled Then _
+        Err.Raise 5, , "Use una copia local .xlsm guardada y editable."
+    Set marca = NombreGlobal("_NeteoV3_Mantenimiento")
+    If Not marca Is Nothing Then Err.Raise 5, , "Finalice el mantenimiento antes de instalar."
+    Set marca = NombreGlobal("_NeteoV4_Cuentas")
+    If Not marca Is Nothing Then Err.Raise 5, , "Finalice la autorización MENÚ antes de instalar."
+    Set datos = ThisWorkbook.Worksheets("DATOS")
+    Set lista = LeerRegistro(): nuevas = (lista Is Nothing)
+    If nuevas Then
+        VerificarZonaRegistroNueva datos
+        Set lista = New Collection
+        lista.Add "1960959235", "C1960959235"
+        lista.Add "1960959271", "C1960959271"
+        lista.Add "1960959226", "C1960959226"
+    End If
+    If Len(alta) > 0 Then
+        If Contiene(lista, alta) Then Err.Raise 5, , "El CUIF ya está en el registro. Use InstalarNeteoUSD para aplicar un perfil pendiente."
+        lista.Add alta, "C" & alta
+    End If
+    Set hojas = New Collection: Set cuifs = New Collection
+    For Each ws In ThisWorkbook.Worksheets
+        If Not EsHojaTecnica(ws.Name) Then
+            cuif = CuifActualNeteoUSD(ws)
+            If Contiene(lista, cuif) Then
+                VerificarAdaptacion ws, cuif
+                hojas.Add ws: cuifs.Add cuif
+            Else
+                Set marca = MarcaPerfil(ws)
+                If Not marca Is Nothing Then Err.Raise 5, , "Una cuenta tiene perfil USD fuera del registro; revise antes de instalar."
+            End If
+        End If
+    Next ws
+    If Not nuevas Then
+        Set marca = NombreGlobal(REGISTRO): Set zona = marca.RefersToRange
+        ultima = zona.Row + zona.Rows.Count - 1
+        If Len(alta) > 0 Then
+            If ultima >= datos.Rows.Count Then Err.Raise 5, , "No queda espacio físico en DATOS!P para el alta."
+            VerificarEspacioAlta datos.Cells(ultima + 1, 16)
+        End If
+    End If
+    If MsgBox("Se aplicará NeteoUSD a " & hojas.Count & " cuentas seleccionadas por CUIF." & vbCrLf & _
+        "Se creará respaldo completo previo. F será fórmula y X será entrada manual; no se convierte F/TRM." & vbCrLf & _
+        "Si falla, cierre SIN guardar y recupere el respaldo. ¿Continuar?", vbYesNo + vbQuestion + vbDefaultButton2) <> vbYes Then Exit Sub
+    eventos = Application.EnableEvents: pantalla = Application.ScreenUpdating: cancelacion = Application.EnableCancelKey
+    capturado = True
+    Application.EnableEvents = False: Application.ScreenUpdating = False: Application.EnableCancelKey = xlErrorHandler
+    copia = NeteoRespaldos.GuardarRespaldoPlantilla("NeteoUSD")
+    tocadas = True
+    datos.Unprotect Password:=CLAVE_HOJA
+    For i = 1 To hojas.Count
+        Set ws = hojas(i): ws.Unprotect Password:=CLAVE_HOJA
+    Next i
+    If nuevas Then
+        datos.Range("P1").Value2 = PROPIEDAD
+        datos.Range("P2:P4").NumberFormat = "@"
+        datos.Range("P2").Value2 = "1960959235": datos.Range("P3").Value2 = "1960959271": datos.Range("P4").Value2 = "1960959226"
+        ThisWorkbook.Names.Add Name:=REGISTRO, RefersTo:="='DATOS'!$P$2:$P$4", Visible:=True
+        ThisWorkbook.Names.Add Name:=INSTALADO, RefersTo:=ReferenciaTexto(PROPIEDAD), Visible:=False
+        ultima = 4
+    End If
+    If Len(alta) > 0 Then
+        ultima = ultima + 1
+        datos.Cells(ultima, 16).NumberFormat = "@": datos.Cells(ultima, 16).Value2 = alta
+        Set marca = NombreGlobal(REGISTRO): marca.RefersTo = "='DATOS'!$P$2:$P$" & ultima
+    End If
+    datos.Range("P1:P" & ultima).Locked = True
+    For i = 1 To hojas.Count
+        Set ws = hojas(i)
+        ws.Names.Add Name:="'" & Replace(ws.Name, "'", "''") & "'!" & PERFIL, RefersTo:=ReferenciaTexto(CStr(cuifs(i))), Visible:=False
+        ws.Range("X11").Value2 = "Valor USD"
+        ws.Range("X11").Interior.Color = RGB(0, 0, 0): ws.Range("X11").Font.Color = RGB(0, 176, 80)
+        AplicarBloqueo ws
+        ultima = Application.Max(12, ObtenerUltimaFilaEntrada(ws))
+        PrepararRango ws, 12, ultima
+        SincronizarFormulas ws, 12, ultima
+    Next i
+Salida:
+    On Error Resume Next
+    If tocadas Then
+        Err.Clear: datos.Protect Password:=CLAVE_HOJA, UserInterfaceOnly:=True
+        If Err.Number <> 0 Then detalle = detalle & " No se protegió DATOS: " & Err.Description
+        For i = 1 To hojas.Count
+            Set ws = hojas(i)
+            Err.Clear: ProtegerHojaTrabajo ws
+            If Err.Number <> 0 Then detalle = detalle & " No se protegió " & ws.Name & ": " & Err.Description
+        Next i
+    End If
+    If capturado Then
+        Err.Clear: Application.EnableCancelKey = cancelacion
+        If Err.Number <> 0 Then detalle = detalle & " No se restauró la cancelación: " & Err.Description
+        Err.Clear: Application.ScreenUpdating = pantalla
+        If Err.Number <> 0 Then detalle = detalle & " No se restauró la pantalla: " & Err.Description
+        Err.Clear: Application.EnableEvents = eventos
+        If Err.Number <> 0 Then detalle = detalle & " No se restauraron los eventos: " & Err.Description
+    End If
+    On Error GoTo 0
+    If detalle <> "" Then
+        If tocadas Then detalle = detalle & vbCrLf & "Cierre SIN guardar y recupere el respaldo: " & copia
+        MsgBox "No se completó NeteoUSD: " & detalle, vbCritical
+    Else
+        MsgBox "NeteoUSD aplicado sin guardar automáticamente. Pruebe antes de guardar." & vbCrLf & "Respaldo: " & copia, vbInformation
+    End If
+    Exit Sub
+Fallo:
+    detalle = Err.Description
+    Resume Salida
+End Sub
