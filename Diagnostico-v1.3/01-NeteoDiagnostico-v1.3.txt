@@ -1,0 +1,396 @@
+﻿Option Explicit
+Option Private Module
+'Diagnóstico global v1.1. Presentación derivada; nunca decide si una entrada es válida.
+'Instalar este módulo estándar con el nombre exacto NeteoDiagnostico.
+'El estado privado vive solo durante una ejecución manual, con eventos desactivados por Módulo 4.
+'Iniciar / Finalizar / Abortar son el único ciclo; no hay eventos, navegación ni correcciones de entradas.
+
+Private Const MARCA_INFORME As String = "NETEO_DIAGNOSTICO_V1"
+Private Const CAPACIDAD_BUFFER As Long = 10000
+Private hojaInforme As Worksheet
+Private buffer() As Variant
+Private cantidadBuffer As Long, filaEscritura As Long, filasEscritas As Long
+Private filaResumen As Long, filaEncabezadoDetalle As Long, cuentasEsperadas As Long, cuentasTerminadas As Long
+Private capacidadAgotada As Boolean, cuentaActual As String
+Private filasCuenta As Long, celdasCuenta As Long, erroresUCuenta As Long, erroresVCuenta As Long
+Private filasTotal As Long, celdasTotal As Long
+Private inicioPendiente As Long, finPendiente As Long
+Private columnasPendientes As String, detallePendiente As String
+
+'Punto de entrada: Módulo 4, exclusivamente al pulsar Validación.
+'Se comprueba propiedad antes de limpiar; la estructura se restaura dentro de ObtenerInforme.
+Public Sub Iniciar(ByVal wb As Workbook, ByVal cantidadCuentas As Long)
+    Dim ultima As Range, ultimaFila As Long, encabezados(1 To 1, 1 To 5) As Variant
+    Dim encabezadosResumen(1 To 1, 1 To 3) As Variant
+    If Not hojaInforme Is Nothing Then Err.Raise 5, , "Ya hay un diagnóstico en curso. No use End ni Restablecer."
+    If Not (wb Is ThisWorkbook) Then Err.Raise 5, , "El diagnóstico pertenece al libro de la macro."
+    If cantidadCuentas < 1 Then Err.Raise 5, , "No hay hojas operativas para revisar."
+    Set hojaInforme = ObtenerInforme(wb)
+    hojaInforme.Unprotect Password:=CLAVE_HOJA
+    If hojaInforme.ProtectContents Then Err.Raise 5, , "No se pudo preparar la protección del diagnóstico."
+    'Invalidar primero el resultado anterior; cualquier fallo posterior deja un informe no completo.
+    hojaInforme.Range("B3").Value2 = "EN PROCESO"
+    Set ultima = hojaInforme.Range("A:E").Find(What:="*", After:=hojaInforme.Cells(1, 1), _
+        LookIn:=xlFormulas, LookAt:=xlPart, SearchOrder:=xlByRows, SearchDirection:=xlPrevious, MatchCase:=False)
+    ultimaFila = 8
+    If Not ultima Is Nothing Then ultimaFila = Application.Max(ultimaFila, ultima.Row)
+    If hojaInforme.AutoFilterMode Then hojaInforme.AutoFilterMode = False
+    hojaInforme.Range("A1:E" & ultimaFila).UnMerge
+    'Conservar siempre la marca de propiedad, incluso si una cancelación interrumpe la limpieza.
+    hojaInforme.Range("B1:E1").Clear
+    hojaInforme.Range("A2:E" & ultimaFila).Clear
+    hojaInforme.Range("A1").Value2 = MARCA_INFORME
+    hojaInforme.Range("A2").Value2 = "Generado"
+    hojaInforme.Range("B2").Value2 = Now
+    hojaInforme.Range("B2").NumberFormat = "dd/mm/yyyy hh:mm:ss"
+    hojaInforme.Range("A5").Value2 = "Aviso"
+    hojaInforme.Range("A6").Value2 = "Resultado"
+    hojaInforme.Range("B3:E3").Merge
+    hojaInforme.Range("B4:E4").Merge
+    hojaInforme.Range("B5:E5").Merge
+    hojaInforme.Range("B6:E6").Merge
+    hojaInforme.Range("B3").Value2 = "EN PROCESO"
+    hojaInforme.Range("B5").Value2 = "Refleja la última validación. Vuelva a validar después de corregir o renombrar; no se actualiza al editar."
+    hojaInforme.Range("B6").Value2 = "Validación en curso; no interprete este resultado como completo."
+    cuentasEsperadas = cantidadCuentas
+    filaResumen = 9
+    filaEncabezadoDetalle = 12 + cantidadCuentas
+    If filaEncabezadoDetalle >= hojaInforme.Rows.Count Then Err.Raise 5, , "No cabe el resumen de cuentas en DIAGNÓSTICO."
+    filaEscritura = filaEncabezadoDetalle + 1
+    encabezadosResumen(1, 1) = "Cuenta / hoja"
+    encabezadosResumen(1, 2) = "Cantidad de filas afectadas"
+    encabezadosResumen(1, 3) = "Cantidad de celdas inválidas"
+    hojaInforme.Range("A8:C8").Value2 = encabezadosResumen
+    encabezados(1, 1) = "Hoja": encabezados(1, 2) = "Fila inicial": encabezados(1, 3) = "Fila final"
+    encabezados(1, 4) = "Columnas y campos afectados": encabezados(1, 5) = "Detalle del error"
+    hojaInforme.Cells(filaEncabezadoDetalle, 1).Resize(1, 5).Value2 = encabezados
+    hojaInforme.Columns("A").ColumnWidth = 32
+    hojaInforme.Columns("B:C").ColumnWidth = 17
+    hojaInforme.Columns("D").ColumnWidth = 65
+    hojaInforme.Columns("E").ColumnWidth = 95
+    hojaInforme.Range("A1:E8").Font.Bold = True
+    hojaInforme.Range("A3:E6").WrapText = True
+    hojaInforme.Range("A3:E6").RowHeight = 32
+    With hojaInforme.Range("A8:C8")
+        .Interior.Color = RGB(0, 0, 0)
+        .Font.Color = RGB(255, 255, 255)
+        .WrapText = True
+        .RowHeight = 48
+    End With
+    With hojaInforme.Cells(filaEncabezadoDetalle, 1).Resize(1, 5)
+        .Font.Bold = True
+        .Interior.Color = RGB(0, 0, 0)
+        .Font.Color = RGB(255, 255, 255)
+        .WrapText = True
+        .RowHeight = 32
+    End With
+    ReDim buffer(1 To CAPACIDAD_BUFFER, 1 To 5)
+    'Presentación v1.2: ocultar al final, después de todas las alturas y formatos.
+    hojaInforme.Rows("1:1").Hidden = True
+    hojaInforme.Rows("3:4").Hidden = True
+End Sub
+
+'Una sola cuenta en curso; resumen y agrupación se cierran antes de empezar otra.
+Public Sub IniciarCuenta(ByVal nombreHoja As String)
+    ExigirSesion
+    If cuentaActual <> "" Then Err.Raise 5, , "Falta cerrar la cuenta anterior del diagnóstico."
+    cuentaActual = nombreHoja
+    filasCuenta = 0: celdasCuenta = 0: erroresUCuenta = 0: erroresVCuenta = 0
+    inicioPendiente = 0: finPendiente = 0
+    columnasPendientes = "": detallePendiente = ""
+End Sub
+
+'Consume la matriz de resultados del motor, no vuelve a ejecutar sus validadores ni lee colores.
+'Se llama después de escribir los ajustes C/G/U y de marcar el bloque en la hoja origen.
+Public Sub RegistrarBloque(ByVal nombreHoja As String, ByVal inicio As Long, ByVal cantidad As Long, _
+    ByRef malos() As Boolean, ByRef relaciones() As String, ByRef huecos() As Boolean, _
+    ByRef datos As Variant, ByRef extra As Variant)
+    Dim i As Long, j As Long, cantidadErrores As Long, columnas As String, detalle As String
+    Dim letras As Variant, campos As Variant, motivo As String, valor As Variant
+    ExigirSesion
+    If cuentaActual <> nombreHoja Then Err.Raise 5, , "La cuenta del diagnóstico no coincide con el bloque validado."
+    letras = Array("A", "B", "C", "D", "E", "F", "G", "U", "V")
+    campos = Array("Código Oficina", "Fecha origen Partida", "NIT", "Nombre del cliente", _
+        "Descripción de la partida", "Valor Partida", "Tipo Cliente", "Oficina de Reclasificación", "Partida a reclasificar")
+    For i = 1 To cantidad
+        cantidadErrores = 0: columnas = "": detalle = ""
+        For j = 1 To 9
+            If malos(i, j) Then
+                cantidadErrores = cantidadErrores + 1
+                If columnas <> "" Then columnas = columnas & "; "
+                columnas = columnas & letras(j - 1) & " - " & campos(j - 1)
+                If Not huecos(i) Then
+                    If j <= 7 Then
+                        valor = datos(i, j)
+                    Else
+                        valor = extra(i, j - 7)
+                    End If
+                    motivo = relaciones(i, j)
+                    If motivo = "" Then motivo = MotivoEntrada(j, valor)
+                    If detalle <> "" Then detalle = detalle & "; "
+                    detalle = detalle & letras(j - 1) & ": " & motivo
+                End If
+            End If
+        Next j
+        If cantidadErrores = 0 Then
+            GuardarPendiente
+        Else
+            filasCuenta = filasCuenta + 1: filasTotal = filasTotal + 1
+            celdasCuenta = celdasCuenta + cantidadErrores: celdasTotal = celdasTotal + cantidadErrores
+            If malos(i, 8) Then erroresUCuenta = erroresUCuenta + 1
+            If malos(i, 9) Then erroresVCuenta = erroresVCuenta + 1
+            If huecos(i) Then detalle = "Fila completamente vacía entre partidas: complete las nueve entradas sin usar datos de relleno."
+            AgregarFila inicio + i - 1, columnas, detalle
+        End If
+    Next i
+End Sub
+
+Private Function MotivoEntrada(ByVal campo As Long, ByVal valor As Variant) As String
+    If IsError(valor) Then
+        MotivoEntrada = "Error de Excel en la entrada; revise su origen."
+        Exit Function
+    End If
+    If IsNull(valor) Or IsEmpty(valor) Then
+        MotivoEntrada = "Campo obligatorio vacío."
+        Exit Function
+    End If
+    If Len(Trim(CStr(valor))) = 0 Then
+        MotivoEntrada = "Campo obligatorio vacío."
+        Exit Function
+    End If
+    'Indica qué regla incumple la celda ya rechazada; no es una segunda implementación de la regla.
+    Select Case campo
+        Case 1: MotivoEntrada = "Use un entero de 1 a 999."
+        Case 2: MotivoEntrada = "Use una fecha válida anterior al día actual del equipo."
+        Case 3: MotivoEntrada = "Use de 1 a 100 dígitos; sin letras, guiones ni separadores."
+        Case 4: MotivoEntrada = "Ingrese un nombre no vacío; para Red use una denominación reconocida."
+        Case 5: MotivoEntrada = "Ingrese una descripción no vacía."
+        Case 6: MotivoEntrada = "Use un valor numérico distinto de cero y no una fórmula."
+        Case 7: MotivoEntrada = "Seleccione Clientes o Red y compruebe su coherencia con el catálogo."
+        Case 8: MotivoEntrada = "Seleccione una oficina permitida: 977, 979 o 995."
+        Case 9: MotivoEntrada = "Seleccione Sí o No; Sí debe conservar su tilde."
+    End Select
+End Function
+
+'Solo se agrupan filas consecutivas de esta cuenta con idénticos campos y motivos.
+'El intervalo pendiente sobrevive al límite de lectura de 10.000 filas; no se pierde al cambiar de bloque.
+Private Sub AgregarFila(ByVal fila As Long, ByVal columnas As String, ByVal detalle As String)
+    If inicioPendiente > 0 Then
+        If fila = finPendiente + 1 And columnas = columnasPendientes And detalle = detallePendiente Then
+            finPendiente = fila
+            Exit Sub
+        End If
+        GuardarPendiente
+    End If
+    inicioPendiente = fila: finPendiente = fila
+    columnasPendientes = columnas: detallePendiente = detalle
+End Sub
+
+Private Sub GuardarPendiente()
+    If inicioPendiente = 0 Then Exit Sub
+    If Not capacidadAgotada Then
+        If filasEscritas + cantidadBuffer >= hojaInforme.Rows.Count - filaEncabezadoDetalle Then
+            capacidadAgotada = True
+        Else
+            cantidadBuffer = cantidadBuffer + 1
+            buffer(cantidadBuffer, 1) = TextoSeguro(cuentaActual)
+            buffer(cantidadBuffer, 2) = inicioPendiente
+            buffer(cantidadBuffer, 3) = finPendiente
+            buffer(cantidadBuffer, 4) = TextoSeguro(columnasPendientes)
+            buffer(cantidadBuffer, 5) = TextoSeguro(detallePendiente)
+            If cantidadBuffer = CAPACIDAD_BUFFER Then VaciarBuffer
+        End If
+    End If
+    inicioPendiente = 0: finPendiente = 0
+    columnasPendientes = "": detallePendiente = ""
+End Sub
+
+Private Sub VaciarBuffer()
+    Dim salida() As Variant, i As Long, j As Long, zona As Range
+    If cantidadBuffer = 0 Then Exit Sub
+    If cantidadBuffer = CAPACIDAD_BUFFER Then
+        Set zona = hojaInforme.Cells(filaEscritura, 1).Resize(cantidadBuffer, 5)
+        zona.Columns(1).NumberFormat = "@"
+        zona.Columns(4).Resize(, 2).NumberFormat = "@"
+        zona.Value2 = buffer
+    Else
+        ReDim salida(1 To cantidadBuffer, 1 To 5)
+        For i = 1 To cantidadBuffer
+            For j = 1 To 5
+                salida(i, j) = buffer(i, j)
+            Next j
+        Next i
+        Set zona = hojaInforme.Cells(filaEscritura, 1).Resize(cantidadBuffer, 5)
+        zona.Columns(1).NumberFormat = "@"
+        zona.Columns(4).Resize(, 2).NumberFormat = "@"
+        zona.Value2 = salida
+    End If
+    zona.VerticalAlignment = xlTop
+    zona.Columns(4).Resize(, 2).WrapText = True
+    zona.RowHeight = 60
+    filasEscritas = filasEscritas + cantidadBuffer
+    filaEscritura = filaEscritura + cantidadBuffer
+    cantidadBuffer = 0
+End Sub
+
+Public Sub FinalizarCuenta()
+    Dim resumen(1 To 1, 1 To 3) As Variant
+    ExigirSesion
+    If cuentaActual = "" Then Err.Raise 5, , "No hay una cuenta de diagnóstico abierta."
+    GuardarPendiente
+    resumen(1, 1) = TextoSeguro(cuentaActual): resumen(1, 2) = filasCuenta: resumen(1, 3) = celdasCuenta
+    hojaInforme.Cells(filaResumen, 1).NumberFormat = "@"
+    hojaInforme.Cells(filaResumen, 1).Resize(1, 3).Value2 = resumen
+    filaResumen = filaResumen + 1: cuentasTerminadas = cuentasTerminadas + 1
+    cuentaActual = ""
+End Sub
+
+'La falta de espacio impide publicar detalle completo, pero nunca detiene la validación/conteos.
+Public Sub Finalizar(ByVal erroresValidados As Long, ByRef mensaje As String)
+    Dim ultimaFila As Long
+    ExigirSesion
+    If cuentaActual <> "" Or cuentasTerminadas <> cuentasEsperadas Then Err.Raise 5, , "El recorrido global no se completó."
+    If celdasTotal <> erroresValidados Then Err.Raise 5, , "No coinciden los conteos del diagnóstico y del motor."
+    VaciarBuffer
+    ultimaFila = Application.Max(filaEncabezadoDetalle, filaEscritura - 1)
+    hojaInforme.Cells(filaEncabezadoDetalle, 1).Resize(ultimaFila - filaEncabezadoDetalle + 1, 5).AutoFilter
+    hojaInforme.Range("B6").Value2 = cuentasTerminadas & " cuentas; " & filasTotal & " filas afectadas; " & celdasTotal & " celdas inválidas."
+    If capacidadAgotada Then
+        'B3 permanece interno: la advertencia de capacidad también debe persistir en la fila visible Resultado.
+        hojaInforme.Range("B6").Value2 = hojaInforme.Range("B6").Value2 & " ATENCIÓN: detalle INCOMPLETO por capacidad; el resumen global está completo."
+        hojaInforme.Range("B3").Value2 = "INCOMPLETO: se agotó el espacio del detalle. El resumen global sí está completo."
+        mensaje = "La validación de todas las cuentas terminó, pero DIAGNÓSTICO está INCOMPLETO por capacidad. " & _
+            "El resumen contiene los totales completos; el detalle no contiene todas las incidencias. No lo use como listado exhaustivo."
+    Else
+        hojaInforme.Range("B3").Value2 = "COMPLETO"
+        mensaje = "Validación global terminada: " & celdasTotal & " celdas inválidas en " & filasTotal & _
+            " filas de " & cuentasTerminadas & " cuentas revisadas. Revise la hoja DIAGNÓSTICO."
+    End If
+    ProtegerInforme
+    If hojaInforme.Visible <> xlSheetVisible Then Err.Raise 5, "NeteoDiagnostico.Finalizar", _
+        "DIAGNÓSTICO está oculta. Solicite al Analista que la haga visible y vuelva a ejecutar Validación."
+    hojaInforme.Activate
+    LimpiarSesion
+End Sub
+
+'Se invalida el informe ante cualquier fallo, incluidos errores de validación o de escritura.
+'Devuelve incidencias de cierre para no ocultar un fallo al reponer la protección.
+Public Function Abortar(ByVal motivo As String) As String
+    Dim cierre As String, marca As Variant, propia As Boolean
+    If hojaInforme Is Nothing Then LimpiarSesion: Exit Function
+    On Error Resume Next
+    Err.Clear
+    marca = hojaInforme.Range("A1").Value2
+    If Err.Number <> 0 Then
+        cierre = " No se pudo comprobar la propiedad del informe: " & Err.Description
+    ElseIf Not IsError(marca) Then
+        propia = (CStr(marca) = MARCA_INFORME)
+    End If
+    If propia Then
+        'Finalizar pudo haber protegido antes de fallar. Desproteger antes de invalidar el estado.
+        Err.Clear
+        hojaInforme.Unprotect Password:=CLAVE_HOJA
+        If Err.Number <> 0 Then
+            cierre = cierre & " No se pudo desproteger el informe para invalidarlo: " & Err.Description & _
+                ". El informe puede conservar el estado anterior; no lo atribuya a esta ejecución."
+        Else
+            Err.Clear
+            hojaInforme.Range("B3").Value2 = "INCOMPLETO: validación detenida."
+            If Err.Number <> 0 Then cierre = cierre & " No se pudo escribir INCOMPLETO: " & Err.Description & _
+                ". El informe puede conservar el estado anterior; no lo atribuya a esta ejecución."
+            Err.Clear
+            hojaInforme.Range("B6").Value2 = "Resumen y detalle parciales; repita Validación después de resolver el fallo."
+            If Err.Number <> 0 Then cierre = cierre & " No se pudo escribir la advertencia: " & Err.Description
+        End If
+        Err.Clear
+        ProtegerInforme
+        If Err.Number <> 0 Then cierre = cierre & " No se restauró la protección de DIAGNÓSTICO: " & Err.Description
+    Else
+        cierre = cierre & " No se reconoció una hoja propia; no se alteró su contenido. El informe puede conservar el estado anterior."
+    End If
+    On Error GoTo 0
+    LimpiarSesion
+    Abortar = cierre
+End Function
+
+Private Sub ProtegerInforme()
+    'No se depende de UserInterfaceOnly: cada nueva generación desprotege y vuelve a proteger explícitamente.
+    'Las entradas del informe están bloqueadas. Solo se permite ajustar alto/ancho para leer motivos largos.
+    hojaInforme.Protect Password:=CLAVE_HOJA, DrawingObjects:=True, Contents:=True, Scenarios:=True, _
+        AllowFiltering:=True, AllowFormattingRows:=True, AllowFormattingColumns:=True
+    hojaInforme.EnableSelection = xlNoRestrictions
+    If Not hojaInforme.ProtectContents Then Err.Raise 5, , "No se protegió DIAGNÓSTICO."
+End Sub
+
+Private Sub ExigirSesion()
+    If hojaInforme Is Nothing Then Err.Raise 5, , "No hay una generación de diagnóstico iniciada."
+End Sub
+
+Private Sub LimpiarSesion()
+    Set hojaInforme = Nothing
+    Erase buffer
+    cantidadBuffer = 0: filaEscritura = 0: filasEscritas = 0
+    filaResumen = 0: filaEncabezadoDetalle = 0: cuentasEsperadas = 0: cuentasTerminadas = 0
+    capacidadAgotada = False: cuentaActual = ""
+    filasCuenta = 0: celdasCuenta = 0: erroresUCuenta = 0: erroresVCuenta = 0
+    filasTotal = 0: celdasTotal = 0: inicioPendiente = 0: finPendiente = 0
+    columnasPendientes = "": detallePendiente = ""
+End Sub
+
+Private Function TextoSeguro(ByVal texto As String) As String
+    TextoSeguro = "'" & texto
+End Function
+
+'La colisión se verifica en todas las pestañas, incluidas las hojas de gráfico.
+'No se borra ni se renombra una hoja ajena con nombre reservado.
+Private Function ObtenerInforme(ByVal wb As Workbook) As Worksheet
+    Dim pestana As Object, encontrada As Worksheet, coincidencias As Long
+    Dim estructuraAnterior As Boolean, ventanasAnteriores As Boolean, estructuraTocada As Boolean
+    Dim numeroError As Long, descripcion As String
+    For Each pestana In wb.Sheets
+        If UCase(Trim(pestana.Name)) = "DIAGNÓSTICO" Or UCase(Trim(pestana.Name)) = "DIAGNOSTICO" Then
+            coincidencias = coincidencias + 1
+            If Not TypeOf pestana Is Worksheet Then Err.Raise 5, , "Hay una pestaña ajena llamada DIAGNÓSTICO. No se modificó la hoja existente."
+            Set encontrada = pestana
+        End If
+    Next pestana
+    If coincidencias > 1 Then Err.Raise 5, , "Existen DIAGNÓSTICO y DIAGNOSTICO. Resuelva la colisión en una copia; no se modificó ninguna."
+    If Not encontrada Is Nothing Then
+        If IsError(encontrada.Range("A1").Value2) Then Err.Raise 5, , "No se reconoce la propiedad de DIAGNÓSTICO. No se modificó la hoja existente."
+        If CStr(encontrada.Range("A1").Value2) <> MARCA_INFORME Then _
+            Err.Raise 5, , "DIAGNÓSTICO ya existe y no pertenece a este informe. No se modificó la hoja existente."
+        Set ObtenerInforme = encontrada
+        Exit Function
+    End If
+    estructuraAnterior = wb.ProtectStructure: ventanasAnteriores = wb.ProtectWindows
+    On Error GoTo Fallo
+    If estructuraAnterior Or ventanasAnteriores Then
+        estructuraTocada = True
+        wb.Unprotect Password:=CLAVE_HOJA
+    End If
+    Set encontrada = wb.Worksheets.Add(After:=wb.Sheets(wb.Sheets.Count))
+    Set hojaInforme = encontrada
+    'Reservar el nombre antes de escribir para que el motor no trate el informe como una CUENTA.
+    encontrada.Name = "DIAGNÓSTICO"
+    encontrada.Range("A1").Value2 = MARCA_INFORME
+    encontrada.Protect Password:=CLAVE_HOJA, DrawingObjects:=True, Contents:=True, Scenarios:=True
+    GoTo Salida
+Fallo:
+    numeroError = Err.Number: descripcion = Err.Description
+Salida:
+    On Error Resume Next
+    If estructuraTocada Then
+        Err.Clear
+        wb.Protect Password:=CLAVE_HOJA, Structure:=estructuraAnterior, Windows:=ventanasAnteriores
+        If Err.Number <> 0 Then
+            descripcion = descripcion & " No se restauró la estructura: " & Err.Description
+            If numeroError = 0 Then numeroError = 5
+        ElseIf wb.ProtectStructure <> estructuraAnterior Or wb.ProtectWindows <> ventanasAnteriores Then
+            descripcion = descripcion & " No coincide la protección anterior del libro."
+            If numeroError = 0 Then numeroError = 5
+        End If
+    End If
+    On Error GoTo 0
+    If numeroError <> 0 Then Err.Raise numeroError, "Preparar DIAGNÓSTICO", descripcion
+    Set ObtenerInforme = encontrada
+End Function
